@@ -150,10 +150,9 @@ UNDERSTANDING THE REPORT:
 
 DEPENDENCIES:
   • Python 3.7+
-  • pandas (data manipulation)
+  • polars (data manipulation, parquet file support)
   • numpy (numerical computing)
   • matplotlib (visualization)
-  • pyarrow (parquet file support)
 
 DATA SOURCE:
   • Format: Apache Parquet (columnar, compressed)
@@ -169,7 +168,7 @@ SCRIPT COMPLEXITY:
 
 ALGORITHM EFFICIENCY:
   • Data loading: O(n) with parquet streaming
-  • Aggregations: O(n) with pandas groupby
+  • Aggregations: O(n) with polars group_by
   • Visualization: O(n) matplotlib rendering
   • Overall: Linear time complexity for 320K records
 

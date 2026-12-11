@@ -6,7 +6,7 @@ This is a **production-ready Python script** that analyzes system process monito
 
 ### Quick Facts
 - **Lines of Code:** 1,116 (well-structured, documented)
-- **Dependencies:** pandas, numpy, matplotlib, pyarrow
+- **Dependencies:** polars, numpy, matplotlib
 - **Runtime:** ~2-3 seconds for 320K records
 - **Output Size:** 484 KB (report + 7 visualizations)
 - **Report Format:** Markdown with embedded PNG figures
@@ -316,10 +316,10 @@ REPORT_PATH = Path("/your/output/path/report.md")
 ### Adjusting Analysis Thresholds
 ```python
 # Change percentile for outlier detection (line ~220)
-high_cpu_threshold = df['CPU_PERCENT'].quantile(0.95)
+high_cpu_threshold = df['CPU_PERCENT'].quantile(0.95, interpolation="linear")
 
 # Modify to:
-high_cpu_threshold = df['CPU_PERCENT'].quantile(0.90)  # Stricter
+high_cpu_threshold = df['CPU_PERCENT'].quantile(0.90, interpolation="linear")  # Stricter
 ```
 
 ### Adding New Metrics
@@ -355,30 +355,30 @@ while true; do top -bn1 >> top_output.txt; sleep 1; done
 Edit percentile values:
 ```python
 # Find high-usage outliers at stricter level
-threshold = df['CPU_PERCENT'].quantile(0.99)  # Instead of 0.95
+threshold = df['CPU_PERCENT'].quantile(0.99, interpolation="linear")  # Instead of 0.95
 ```
 
 ### For Specific User/Process Filtering
 Add before analysis:
 ```python
 # Filter to specific user
-df = df[df['USER'] == 'robbiec']
+df = df.filter(pl.col('USER') == 'robbiec')
 
 # Or specific process
-df = df[df['COMMAND'].str.contains('python')]
+df = df.filter(pl.col('COMMAND').str.contains('python'))
 ```
 
 ---
 
 ## Troubleshooting
 
-### Issue: "ModuleNotFoundError: No module named 'pandas'"
+### Issue: "ModuleNotFoundError: No module named 'polars'"
 ```bash
 # Ensure using correct venv
-.venv/bin/python3 -c "import pandas; print(pandas.__version__)"
+.venv/bin/python3 -c "import polars; print(polars.__version__)"
 
 # Or install missing packages
-.venv/bin/pip install pandas numpy matplotlib pyarrow
+.venv/bin/pip install polars numpy matplotlib
 ```
 
 ### Issue: "FileNotFoundError: formatted_data/top_processes.parquet"

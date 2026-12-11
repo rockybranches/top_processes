@@ -9,7 +9,7 @@ import re
 import sys
 from pathlib import Path
 from datetime import datetime
-import pandas as pd
+import polars as pl
 
 
 def parse_timestamp_from_header(header_line: str):
@@ -28,7 +28,7 @@ def parse_timestamp_from_header(header_line: str):
     return None
 
 
-def parse_top_output(file_path: str) -> pd.DataFrame:
+def parse_top_output(file_path: str) -> pl.DataFrame:
     """
     Parse top command output with time-binned snapshots and return as a DataFrame.
 
@@ -138,7 +138,7 @@ def parse_top_output(file_path: str) -> pd.DataFrame:
     if not all_data:
         raise ValueError("No valid data rows found in file")
 
-    return pd.DataFrame(all_data)
+    return pl.DataFrame(all_data, infer_schema_length=None)
 
 
 def parse_memory(mem_str: str) -> float:
@@ -193,13 +193,15 @@ def main():
         output_path.parent.mkdir(parents=True, exist_ok=True)
 
         # Export to parquet
-        df.to_parquet(args.output, index=False)
+        df.write_parquet(args.output)
         print(f"Successfully exported to {args.output}")
         print(f"File size: {output_path.stat().st_size / 1024:.2f} KB")
 
         # Print data info
         print(f"\nDataFrame shape: {df.shape}")
-        print(f"\nColumn types:\n{df.dtypes}")
+        print("\nColumn types:")
+        for name, dtype in df.schema.items():
+            print(f"{name:<12} {dtype}")
 
     except Exception as e:
         print(f"Error: {e}", file=sys.stderr)

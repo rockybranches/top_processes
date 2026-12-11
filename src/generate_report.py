@@ -75,6 +75,12 @@ def _round2(frame):
 # order from run to run.
 
 
+def _std(series):
+    """Sample standard deviation; NaN when there are fewer than two values."""
+    value = series.std()
+    return float("nan") if value is None else value
+
+
 def state_counts(df):
     """Count rows per process state, most common first, as {state: count}."""
     counts = (
@@ -1262,13 +1268,13 @@ def summary():
         click.echo(f"📊 CPU Metrics:")
         click.echo(f"   • Peak: {df['CPU_PERCENT'].max():.1f}%")
         click.echo(f"   • Mean: {df['CPU_PERCENT'].mean():.2f}%")
-        click.echo(f"   • Std Dev: {df['CPU_PERCENT'].std():.2f}%\n")
+        click.echo(f"   • Std Dev: {_std(df['CPU_PERCENT']):.2f}%\n")
 
         # Memory metrics
         click.echo(f"🧠 Memory Metrics:")
         click.echo(f"   • Peak: {df['MEM_PERCENT'].max():.2f}%")
         click.echo(f"   • Mean: {df['MEM_PERCENT'].mean():.2f}%")
-        click.echo(f"   • Std Dev: {df['MEM_PERCENT'].std():.2f}%\n")
+        click.echo(f"   • Std Dev: {_std(df['MEM_PERCENT']):.2f}%\n")
 
         # State distribution
         click.echo(f"📋 Process States:")

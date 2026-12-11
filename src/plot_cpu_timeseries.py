@@ -6,7 +6,7 @@ Generate a time series plot of CPU percentage from parsed top data.
 import argparse
 import sys
 from pathlib import Path
-import pandas as pd
+import polars as pl
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
 from datetime import datetime, timedelta
@@ -26,25 +26,31 @@ def plot_cpu_timeseries(parquet_file: str, output_file: str = "cpu-pct.png"):
         raise FileNotFoundError(f"Parquet file not found: {parquet_file}")
 
     print(f"Loading data from {parquet_file}...")
-    df = pd.read_parquet(parquet_file)
+    df = pl.read_parquet(parquet_file)
 
-    # Convert TIMESTAMP to datetime (assuming current date)
-    # Since we only have HH:MM:SS, we'll use a reference date
-    df["datetime"] = pd.to_datetime(df["TIMESTAMP"], format="%H:%M:%S")
-
-    # Calculate statistics per timestamp
-    print("Calculating CPU statistics by timestamp...")
-    cpu_stats = (
-        df.groupby("datetime")
-        .agg({"CPU_PERCENT": ["mean", "median", "max", "std"]})
-        .reset_index()
+    # Convert TIMESTAMP to datetime
+    # Since we only have HH:MM:SS, we'll use a reference date (1900-01-01)
+    df = df.with_columns(
+        (pl.lit("1900-01-01 ") + pl.col("TIMESTAMP"))
+        .str.to_datetime("%Y-%m-%d %H:%M:%S")
+        .alias("datetime")
     )
 
-    # Flatten column names
-    cpu_stats.columns = ["datetime", "cpu_mean", "cpu_median", "cpu_max", "cpu_std"]
-
-    # Sort by datetime
-    cpu_stats = cpu_stats.sort_values("datetime")
+    # Calculate statistics per timestamp, sorted by datetime
+    print("Calculating CPU statistics by timestamp...")
+    cpu_stats = (
+        df.group_by("datetime")
+        .agg(
+            pl.col("CPU_PERCENT").mean().alias("cpu_mean"),
+            pl.col("CPU_PERCENT").median().alias("cpu_median"),
+            pl.col("CPU_PERCENT").max().alias("cpu_max"),
+            pl.col("CPU_PERCENT").std().alias("cpu_std"),
+        )
+        .sort("datetime")
+    )
+    times = cpu_stats["datetime"].to_numpy()
+    cpu_mean = cpu_stats["cpu_mean"].to_numpy()
+    cpu_std = cpu_stats["cpu_std"].to_numpy()
 
     print(f"Creating time series plot with {len(cpu_stats)} time snapshots...")
 
@@ -53,24 +59,24 @@ def plot_cpu_timeseries(parquet_file: str, output_file: str = "cpu-pct.png"):
 
     # Plot different CPU metrics
     ax.plot(
-        cpu_stats["datetime"],
-        cpu_stats["cpu_mean"],
+        times,
+        cpu_mean,
         label="Mean CPU %",
         linewidth=2,
         color="#1f77b4",
         alpha=0.8,
     )
     ax.plot(
-        cpu_stats["datetime"],
-        cpu_stats["cpu_median"],
+        times,
+        cpu_stats["cpu_median"].to_numpy(),
         label="Median CPU %",
         linewidth=2,
         color="#ff7f0e",
         alpha=0.8,
     )
     ax.plot(
-        cpu_stats["datetime"],
-        cpu_stats["cpu_max"],
+        times,
+        cpu_stats["cpu_max"].to_numpy(),
         label="Max CPU %",
         linewidth=2,
         color="#d62728",
@@ -79,9 +85,9 @@ def plot_cpu_timeseries(parquet_file: str, output_file: str = "cpu-pct.png"):
 
     # Fill area for std deviation around mean
     ax.fill_between(
-        cpu_stats["datetime"],
-        cpu_stats["cpu_mean"] - cpu_stats["cpu_std"],
-        cpu_stats["cpu_mean"] + cpu_stats["cpu_std"],
+        times,
+        cpu_mean - cpu_std,
+        cpu_mean + cpu_std,
         alpha=0.2,
         color="#1f77b4",
         label="Mean ± 1 Std Dev",

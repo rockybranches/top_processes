@@ -60,29 +60,29 @@ __Usage:__
 To prepare data for public sharing, anonymize usernames and sensitive process names:
 
 ```python
-import pandas as pd
+import polars as pl
 import hashlib
 
 def anonymize_data(df):
     """Anonymize sensitive user and process information."""
-    df = df.copy()
-    
     # Map usernames to generic identifiers
-    users = df['USER'].unique()
+    users = df['USER'].unique(maintain_order=True)
     user_map = {user: f'user_{i}' for i, user in enumerate(users)}
-    df['USER'] = df['USER'].map(user_map)
-    
-    # Optionally hash process names
-    df['COMMAND_HASH'] = df['COMMAND'].apply(
-        lambda x: hashlib.md5(x.encode()).hexdigest()[:8]
+
+    return df.with_columns(
+        pl.col('USER').replace_strict(user_map),
+        # Optionally hash process names
+        pl.col('COMMAND')
+        .map_elements(
+            lambda x: hashlib.md5(x.encode()).hexdigest()[:8], return_dtype=pl.String
+        )
+        .alias('COMMAND_HASH'),
     )
-    
-    return df
 
 # Usage:
-df = pd.read_parquet('formatted_data/top_processes.parquet')
+df = pl.read_parquet('formatted_data/top_processes.parquet')
 df_anon = anonymize_data(df)
-df_anon.to_parquet('formatted_data/top_processes_anonymized.parquet', index=False)
+df_anon.write_parquet('formatted_data/top_processes_anonymized.parquet')
 ```
 
 **Note:** The `.gitignore` file is configured to prevent accidental commits of parquet files.

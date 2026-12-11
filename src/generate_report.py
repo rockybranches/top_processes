@@ -7,7 +7,7 @@ identifying the key factors contributing to CPU, memory, and I/O bound slowdowns
 clear recommendations for system optimization.
 """
 
-import pandas as pd
+import polars as pl
 import numpy as np
 import matplotlib.pyplot as plt
 from pathlib import Path
@@ -39,10 +39,15 @@ OUTPUT_DIR.mkdir(exist_ok=True)
 
 def load_data():
     """Load and validate the dataset."""
-    df = pd.read_parquet(DATA_PATH)
+    df = pl.read_parquet(DATA_PATH)
 
-    # Convert TIMESTAMP to datetime for analysis
-    df["TIMESTAMP"] = pd.to_datetime(df["TIMESTAMP"], format="%H:%M:%S")
+    # Convert TIMESTAMP to datetime for analysis. The data only has HH:MM:SS,
+    # so the date part is the 1900-01-01 placeholder strptime would give.
+    df = df.with_columns(
+        (pl.lit("1900-01-01 ") + pl.col("TIMESTAMP"))
+        .str.to_datetime("%Y-%m-%d %H:%M:%S")
+        .alias("TIMESTAMP")
+    )
 
     return df
 
@@ -52,43 +57,91 @@ def load_data():
 # ============================================================================
 
 
+def _stats(column, **named_stats):
+    """Build aggregation expressions: _stats("CPU_PERCENT", mean_cpu="mean")."""
+    return [
+        getattr(pl.col(column), stat)().alias(name)
+        for name, stat in named_stats.items()
+    ]
+
+
+def _round2(frame):
+    """Round every float column to 2 decimals."""
+    return frame.with_columns(pl.selectors.float().round(2))
+
+
+# Sorting note: wherever a table is ranked by a metric, the group key is the
+# second sort column, so rows with equal values always come out in the same
+# order from run to run.
+
+
+def _std(series):
+    """Sample standard deviation; NaN when there are fewer than two values."""
+    value = series.std()
+    return float("nan") if value is None else value
+
+
+def state_counts(df):
+    """Count rows per process state, most common first, as {state: count}."""
+    counts = (
+        df.group_by("STATE", maintain_order=True)
+        .len(name="count")
+        .sort("count", descending=True, maintain_order=True)
+    )
+    return dict(zip(counts["STATE"].to_list(), counts["count"].to_list()))
+
+
+def cpu_by_command(df):
+    """Per-command CPU statistics for commands seen more than once, busiest first."""
+    cpu_by_cmd = _round2(
+        df.group_by("COMMAND").agg(
+            _stats(
+                "CPU_PERCENT",
+                mean_cpu="mean",
+                max_cpu="max",
+                std_cpu="std",
+                observations="count",
+            )
+        )
+    )
+    return cpu_by_cmd.filter(pl.col("observations") > 1).sort(
+        ["mean_cpu", "COMMAND"], descending=[True, True]
+    )
+
+
 def analyze_cpu_bound(df):
     """Identify CPU-bound processes and patterns."""
     analysis = {}
 
     # Top CPU consumers by process
-    cpu_by_cmd = (
-        df.groupby("COMMAND")
-        .agg({"CPU_PERCENT": ["mean", "max", "std", "count"]})
-        .round(2)
-    )
-    cpu_by_cmd.columns = ["mean_cpu", "max_cpu", "std_cpu", "observations"]
-    cpu_by_cmd = cpu_by_cmd[cpu_by_cmd["observations"] > 1].sort_values(
-        "mean_cpu", ascending=False
-    )
-
-    analysis["top_cpu_commands"] = cpu_by_cmd.head(10)
+    analysis["top_cpu_commands"] = cpu_by_command(df).head(10)
 
     # Top CPU consumers by user
-    cpu_by_user = (
-        df.groupby("USER").agg({"CPU_PERCENT": ["mean", "max", "sum"]}).round(2)
-    )
-    cpu_by_user.columns = ["mean_cpu", "max_cpu", "total_cpu_hours"]
-    cpu_by_user = cpu_by_user.sort_values("mean_cpu", ascending=False)
+    cpu_by_user = _round2(
+        df.group_by("USER").agg(
+            _stats(
+                "CPU_PERCENT", mean_cpu="mean", max_cpu="max", total_cpu_hours="sum"
+            )
+        )
+    ).sort(["mean_cpu", "USER"], descending=[True, True])
 
     analysis["cpu_by_user"] = cpu_by_user
 
     # Time-based CPU patterns (identify peak usage times)
-    cpu_by_time = (
-        df.groupby("TIMESTAMP")["CPU_PERCENT"].agg(["mean", "max", "sum"]).round(2)
-    )
+    cpu_by_time = _round2(
+        df.group_by("TIMESTAMP").agg(
+            _stats("CPU_PERCENT", mean="mean", max="max", sum="sum")
+        )
+    ).sort("TIMESTAMP")
     analysis["cpu_time_series"] = cpu_by_time
 
     # Identify high-CPU spikes
-    high_cpu_threshold = df["CPU_PERCENT"].quantile(0.95)
-    high_cpu_processes = df[df["CPU_PERCENT"] > high_cpu_threshold][
-        ["TIMESTAMP", "COMMAND", "USER", "CPU_PERCENT"]
-    ].sort_values("CPU_PERCENT", ascending=False)
+    high_cpu_threshold = df["CPU_PERCENT"].quantile(0.95, interpolation="linear")
+    high_cpu_processes = (
+        df.filter(pl.col("CPU_PERCENT") > high_cpu_threshold)
+        .select("TIMESTAMP", "COMMAND", "USER", "CPU_PERCENT")
+        .sort("CPU_PERCENT", descending=True, maintain_order=True)
+    )
     analysis["high_cpu_processes"] = high_cpu_processes.head(20)
     analysis["high_cpu_threshold"] = high_cpu_threshold
 
@@ -100,68 +153,59 @@ def analyze_memory_bound(df):
     analysis = {}
 
     # Top memory consumers by process
-    mem_by_cmd = (
-        df.groupby("COMMAND")
-        .agg(
-            {
-                "MEM_PERCENT": ["mean", "max", "std"],
-                "RES_MB": ["mean", "max"],
-                "VIRT_MB": ["mean", "max"],
-            }
+    mem_by_cmd = _round2(
+        df.group_by("COMMAND").agg(
+            _stats(
+                "MEM_PERCENT",
+                mean_mem_pct="mean",
+                max_mem_pct="max",
+                std_mem_pct="std",
+            )
+            + _stats("RES_MB", mean_res_mb="mean", max_res_mb="max")
+            + _stats("VIRT_MB", mean_virt_mb="mean", max_virt_mb="max")
         )
-        .round(2)
-    )
-    mem_by_cmd.columns = [
-        "mean_mem_pct",
-        "max_mem_pct",
-        "std_mem_pct",
-        "mean_res_mb",
-        "max_res_mb",
-        "mean_virt_mb",
-        "max_virt_mb",
-    ]
-    mem_by_cmd = mem_by_cmd.sort_values("mean_mem_pct", ascending=False)
+    ).sort(["mean_mem_pct", "COMMAND"], descending=[True, True])
 
     analysis["top_memory_commands"] = mem_by_cmd.head(10)
 
     # Top memory consumers by user
-    mem_by_user = (
-        df.groupby("USER")
-        .agg({"MEM_PERCENT": ["mean", "max", "sum"], "RES_MB": ["mean", "max", "sum"]})
-        .round(2)
-    )
-    mem_by_user.columns = [
-        "mean_mem_pct",
-        "max_mem_pct",
-        "total_mem_pct",
-        "mean_res_mb",
-        "max_res_mb",
-        "total_res_mb",
-    ]
-    mem_by_user = mem_by_user.sort_values("mean_mem_pct", ascending=False)
+    mem_by_user = _round2(
+        df.group_by("USER").agg(
+            _stats(
+                "MEM_PERCENT",
+                mean_mem_pct="mean",
+                max_mem_pct="max",
+                total_mem_pct="sum",
+            )
+            + _stats(
+                "RES_MB", mean_res_mb="mean", max_res_mb="max", total_res_mb="sum"
+            )
+        )
+    ).sort(["mean_mem_pct", "USER"], descending=[True, True])
 
     analysis["memory_by_user"] = mem_by_user
 
     # Memory over time
-    mem_by_time = (
-        df.groupby("TIMESTAMP")
-        .agg({"MEM_PERCENT": ["mean", "max", "sum"], "RES_MB": ["mean", "sum"]})
-        .round(2)
-    )
-    mem_by_time.columns = [
-        "mean_mem_pct",
-        "max_mem_pct",
-        "total_mem_pct",
-        "mean_res_mb",
-        "total_res_mb",
-    ]
+    mem_by_time = _round2(
+        df.group_by("TIMESTAMP").agg(
+            _stats(
+                "MEM_PERCENT",
+                mean_mem_pct="mean",
+                max_mem_pct="max",
+                total_mem_pct="sum",
+            )
+            + _stats("RES_MB", mean_res_mb="mean", total_res_mb="sum")
+        )
+    ).sort("TIMESTAMP")
     analysis["memory_time_series"] = mem_by_time
 
     # High memory processes
-    high_mem_threshold = df["MEM_PERCENT"].quantile(0.95)
-    high_mem_processes = df[df["MEM_PERCENT"] > high_mem_threshold][
-        ["TIMESTAMP", "COMMAND", "USER", "MEM_PERCENT", "RES_MB"]
-    ].sort_values("MEM_PERCENT", ascending=False)
+    high_mem_threshold = df["MEM_PERCENT"].quantile(0.95, interpolation="linear")
+    high_mem_processes = (
+        df.filter(pl.col("MEM_PERCENT") > high_mem_threshold)
+        .select("TIMESTAMP", "COMMAND", "USER", "MEM_PERCENT", "RES_MB")
+        .sort("MEM_PERCENT", descending=True, maintain_order=True)
+    )
     analysis["high_memory_processes"] = high_mem_processes.head(20)
     analysis["high_mem_threshold"] = high_mem_threshold
 
@@ -180,27 +224,31 @@ def analyze_io_bound(df):
     # Z = Zombie
     # T = Stopped
 
-    state_distribution = df["STATE"].value_counts()
-    analysis["state_distribution"] = state_distribution
+    # {state: count}, most common state first
+    analysis["state_distribution"] = state_counts(df)
 
     # Processes in D state (I/O wait)
     io_wait_processes = (
-        df[df["STATE"] == "D"][["TIMESTAMP", "COMMAND", "USER", "PID"]]
-        .drop_duplicates("COMMAND")
-        .value_counts("COMMAND")
+        df.filter(pl.col("STATE") == "D")
+        .unique(subset="COMMAND", keep="first", maintain_order=True)
+        .group_by("COMMAND", maintain_order=True)
+        .len(name="count")
         .head(15)
     )
     analysis["io_wait_processes"] = io_wait_processes
 
     # By command: proportion in D state
-    cmd_state_dist = df.groupby("COMMAND")["STATE"].value_counts().unstack(fill_value=0)
-    if "D" in cmd_state_dist.columns:
-        cmd_state_dist["D_percentage"] = (
-            cmd_state_dist["D"] / cmd_state_dist.sum(axis=1) * 100
-        ).round(2)
-        io_bound_commands = cmd_state_dist.sort_values("D_percentage", ascending=False)[
-            ["D_percentage"]
-        ].head(10)
+    if "D" in analysis["state_distribution"]:
+        io_bound_commands = (
+            df.group_by("COMMAND")
+            .agg(
+                ((pl.col("STATE") == "D").sum() / pl.len() * 100)
+                .round(2)
+                .alias("D_percentage")
+            )
+            .sort(["D_percentage", "COMMAND"], descending=[True, True])
+            .head(10)
+        )
         analysis["io_bound_commands"] = io_bound_commands
 
     return analysis
@@ -211,21 +259,29 @@ def analyze_system_impact(df):
     analysis = {}
 
     # Total system load
-    total_cpu = df.groupby("TIMESTAMP")["CPU_PERCENT"].sum()
-    total_mem = df.groupby("TIMESTAMP")["MEM_PERCENT"].sum()
+    system_load = (
+        df.group_by("TIMESTAMP")
+        .agg(
+            pl.col("CPU_PERCENT").sum().alias("total_cpu"),
+            pl.col("MEM_PERCENT").sum().alias("total_mem"),
+        )
+        .sort("TIMESTAMP")
+    )
 
-    analysis["peak_system_cpu"] = total_cpu.max()
-    analysis["mean_system_cpu"] = total_cpu.mean()
-    analysis["peak_system_mem"] = total_mem.max()
-    analysis["mean_system_mem"] = total_mem.mean()
+    analysis["peak_system_cpu"] = system_load["total_cpu"].max()
+    analysis["mean_system_cpu"] = system_load["total_cpu"].mean()
+    analysis["peak_system_mem"] = system_load["total_mem"].max()
+    analysis["mean_system_mem"] = system_load["total_mem"].mean()
 
     # Time periods with highest contention
-    system_load = pd.DataFrame({"total_cpu": total_cpu, "total_mem": total_mem})
-    system_load["cpu_rank"] = system_load["total_cpu"].rank(ascending=False)
-    system_load["mem_rank"] = system_load["total_mem"].rank(ascending=False)
-    system_load["combined_rank"] = system_load["cpu_rank"] + system_load["mem_rank"]
+    system_load = system_load.with_columns(
+        pl.col("total_cpu").rank(method="average", descending=True).alias("cpu_rank"),
+        pl.col("total_mem").rank(method="average", descending=True).alias("mem_rank"),
+    ).with_columns((pl.col("cpu_rank") + pl.col("mem_rank")).alias("combined_rank"))
 
-    analysis["high_contention_periods"] = system_load.nsmallest(5, "combined_rank")
+    analysis["high_contention_periods"] = system_load.sort(
+        "combined_rank", maintain_order=True
+    ).head(5)
 
     return analysis
 
@@ -240,23 +296,30 @@ def create_visualizations(df, analysis_cpu, analysis_memory, analysis_io):
 
     # ========== Figure 1: CPU Usage Over Time ==========
     fig, ax = plt.subplots(figsize=(14, 6))
-    cpu_ts = df.groupby("TIMESTAMP")["CPU_PERCENT"].agg(["mean", "max", "std"])
+    cpu_ts = (
+        df.group_by("TIMESTAMP")
+        .agg(_stats("CPU_PERCENT", mean="mean", max="max", std="std"))
+        .sort("TIMESTAMP")
+    )
+    cpu_ts_x = cpu_ts["TIMESTAMP"].to_numpy()
+    cpu_ts_mean = cpu_ts["mean"].to_numpy()
+    cpu_ts_std = cpu_ts["std"].to_numpy()
 
     ax.plot(
-        cpu_ts.index, cpu_ts["mean"], label="Mean CPU %", linewidth=2, color="#1f77b4"
+        cpu_ts_x, cpu_ts_mean, label="Mean CPU %", linewidth=2, color="#1f77b4"
     )
     ax.plot(
-        cpu_ts.index,
-        cpu_ts["max"],
+        cpu_ts_x,
+        cpu_ts["max"].to_numpy(),
         label="Max CPU %",
         linewidth=1.5,
         color="#d62728",
         alpha=0.7,
     )
     ax.fill_between(
-        cpu_ts.index,
-        cpu_ts["mean"] - cpu_ts["std"],
-        cpu_ts["mean"] + cpu_ts["std"],
+        cpu_ts_x,
+        cpu_ts_mean - cpu_ts_std,
+        cpu_ts_mean + cpu_ts_std,
         alpha=0.3,
         color="#1f77b4",
         label="±1 Std Dev",
@@ -282,9 +345,9 @@ def create_visualizations(df, analysis_cpu, analysis_memory, analysis_io):
     top_cpu = analysis_cpu["top_cpu_commands"].head(12)
     colors = plt.cm.get_cmap("RdYlGn")(np.linspace(0.4, 0.9, len(top_cpu)))
 
-    bars = ax.barh(range(len(top_cpu)), top_cpu["mean_cpu"].values, color=colors)
+    bars = ax.barh(range(len(top_cpu)), top_cpu["mean_cpu"].to_numpy(), color=colors)
     ax.set_yticks(range(len(top_cpu)))
-    ax.set_yticklabels(top_cpu.index)
+    ax.set_yticklabels(top_cpu["COMMAND"].to_list())
     ax.set_xlabel("Average CPU Usage (%)", fontsize=12, fontweight="bold")
     ax.set_title(
         "Top CPU-Consuming Processes\n(Processes causing CPU-bound slowdowns)",
@@ -295,7 +358,7 @@ def create_visualizations(df, analysis_cpu, analysis_memory, analysis_io):
     ax.invert_yaxis()
 
     # Add value labels
-    for i, (idx, row) in enumerate(top_cpu.iterrows()):
+    for i, row in enumerate(top_cpu.iter_rows(named=True)):
         ax.text(
             row["mean_cpu"],
             i,
@@ -313,27 +376,34 @@ def create_visualizations(df, analysis_cpu, analysis_memory, analysis_io):
 
     # ========== Figure 3: Memory Usage Over Time ==========
     fig, ax = plt.subplots(figsize=(14, 6))
-    mem_ts = df.groupby("TIMESTAMP")["MEM_PERCENT"].agg(["mean", "max", "std"])
+    mem_ts = (
+        df.group_by("TIMESTAMP")
+        .agg(_stats("MEM_PERCENT", mean="mean", max="max", std="std"))
+        .sort("TIMESTAMP")
+    )
+    mem_ts_x = mem_ts["TIMESTAMP"].to_numpy()
+    mem_ts_mean = mem_ts["mean"].to_numpy()
+    mem_ts_std = mem_ts["std"].to_numpy()
 
     ax.plot(
-        mem_ts.index,
-        mem_ts["mean"],
+        mem_ts_x,
+        mem_ts_mean,
         label="Mean Memory %",
         linewidth=2,
         color="#2ca02c",
     )
     ax.plot(
-        mem_ts.index,
-        mem_ts["max"],
+        mem_ts_x,
+        mem_ts["max"].to_numpy(),
         label="Max Memory %",
         linewidth=1.5,
         color="#ff7f0e",
         alpha=0.7,
     )
     ax.fill_between(
-        mem_ts.index,
-        mem_ts["mean"] - mem_ts["std"],
-        mem_ts["mean"] + mem_ts["std"],
+        mem_ts_x,
+        mem_ts_mean - mem_ts_std,
+        mem_ts_mean + mem_ts_std,
         alpha=0.3,
         color="#2ca02c",
         label="±1 Std Dev",
@@ -361,9 +431,9 @@ def create_visualizations(df, analysis_cpu, analysis_memory, analysis_io):
     top_mem = analysis_memory["top_memory_commands"].head(12)
     colors = plt.cm.get_cmap("RdYlGn_r")(np.linspace(0.3, 0.9, len(top_mem)))
 
-    bars = ax.barh(range(len(top_mem)), top_mem["mean_mem_pct"].values, color=colors)
+    bars = ax.barh(range(len(top_mem)), top_mem["mean_mem_pct"].to_numpy(), color=colors)
     ax.set_yticks(range(len(top_mem)))
-    ax.set_yticklabels(top_mem.index)
+    ax.set_yticklabels(top_mem["COMMAND"].to_list())
     ax.set_xlabel("Average Memory Usage (%)", fontsize=12, fontweight="bold")
     ax.set_title(
         "Top Memory-Consuming Processes\n(Processes causing memory-bound slowdowns)",
@@ -374,7 +444,7 @@ def create_visualizations(df, analysis_cpu, analysis_memory, analysis_io):
     ax.invert_yaxis()
 
     # Add value labels
-    for i, (idx, row) in enumerate(top_mem.iterrows()):
+    for i, row in enumerate(top_mem.iter_rows(named=True)):
         ax.text(
             row["mean_mem_pct"],
             i,
@@ -402,14 +472,14 @@ def create_visualizations(df, analysis_cpu, analysis_memory, analysis_io):
         "T": "Stopped",
     }
 
-    labels = [f"{state_labels.get(s, s)}\n({s})" for s in state_dist.index]
+    labels = [f"{state_labels.get(s, s)}\n({s})" for s in state_dist]
     colors_state = [
         "#d62728" if s == "D" else "#ff7f0e" if s == "R" else "#2ca02c"
-        for s in state_dist.index
+        for s in state_dist
     ]
 
     result = ax.pie(
-        state_dist.values,
+        list(state_dist.values()),
         labels=labels,
         autopct="%1.1f%%",
         colors=colors_state,
@@ -434,14 +504,14 @@ def create_visualizations(df, analysis_cpu, analysis_memory, analysis_io):
 
     # ========== Figure 6: CPU Usage by User ==========
     fig, ax = plt.subplots(figsize=(12, 7))
-    cpu_by_user = analysis_cpu["cpu_by_user"].sort_values("mean_cpu", ascending=True)
+    cpu_by_user = analysis_cpu["cpu_by_user"].sort(["mean_cpu", "USER"])
     colors = plt.cm.get_cmap("tab10")(np.linspace(0.2, 0.8, min(len(cpu_by_user), 10)))
 
     bars = ax.barh(
-        range(len(cpu_by_user)), cpu_by_user["mean_cpu"].values, color=colors
+        range(len(cpu_by_user)), cpu_by_user["mean_cpu"].to_numpy(), color=colors
     )
     ax.set_yticks(range(len(cpu_by_user)))
-    ax.set_yticklabels(cpu_by_user.index, fontsize=11)
+    ax.set_yticklabels(cpu_by_user["USER"].to_list(), fontsize=11)
     ax.set_xlabel("Average CPU Usage (%)", fontsize=12, fontweight="bold")
     ax.set_title(
         "CPU Usage by User Account\n(Identifies which users cause the most CPU contention)",
@@ -451,7 +521,7 @@ def create_visualizations(df, analysis_cpu, analysis_memory, analysis_io):
     )
 
     # Add value labels
-    for i, (idx, row) in enumerate(cpu_by_user.iterrows()):
+    for i, row in enumerate(cpu_by_user.iter_rows(named=True)):
         ax.text(
             row["mean_cpu"],
             i,
@@ -467,16 +537,16 @@ def create_visualizations(df, analysis_cpu, analysis_memory, analysis_io):
 
     # ========== Figure 7: Memory Usage by User ==========
     fig, ax = plt.subplots(figsize=(12, 7))
-    mem_by_user = analysis_memory["memory_by_user"].sort_values(
-        "mean_mem_pct", ascending=True
+    mem_by_user = analysis_memory["memory_by_user"].sort(
+        ["mean_mem_pct", "USER"]
     )
     colors = plt.cm.get_cmap("tab10")(np.linspace(0.2, 0.8, min(len(mem_by_user), 10)))
 
     bars = ax.barh(
-        range(len(mem_by_user)), mem_by_user["mean_mem_pct"].values, color=colors
+        range(len(mem_by_user)), mem_by_user["mean_mem_pct"].to_numpy(), color=colors
     )
     ax.set_yticks(range(len(mem_by_user)))
-    ax.set_yticklabels(mem_by_user.index, fontsize=11)
+    ax.set_yticklabels(mem_by_user["USER"].to_list(), fontsize=11)
     ax.set_xlabel("Average Memory Usage (%)", fontsize=12, fontweight="bold")
     ax.set_title(
         "Memory Usage by User Account\n(Identifies which users cause the most memory contention)",
@@ -486,7 +556,7 @@ def create_visualizations(df, analysis_cpu, analysis_memory, analysis_io):
     )
 
     # Add value labels
-    for i, (idx, row) in enumerate(mem_by_user.iterrows()):
+    for i, row in enumerate(mem_by_user.iter_rows(named=True)):
         ax.text(
             row["mean_mem_pct"],
             i,
@@ -530,11 +600,10 @@ def generate_markdown_report(
 
     # Report Duration
     report.append("### Monitoring Period")
-    timestamps = pd.to_datetime(df["TIMESTAMP"])
     report.append(f"- **Start Time:** {df['TIMESTAMP'].min()}")
     report.append(f"- **End Time:** {df['TIMESTAMP'].max()}")
     report.append(f"- **Duration:** ~40 minutes")
-    report.append(f"- **Total Snapshots:** {df['TIMESTAMP'].nunique():,}")
+    report.append(f"- **Total Snapshots:** {df['TIMESTAMP'].n_unique():,}")
     report.append(f"- **Total Records Analyzed:** {len(df):,}")
     report.append("")
 
@@ -599,17 +668,17 @@ def generate_markdown_report(
     report.append("| Process | Avg CPU % | Max CPU % | Observations |")
     report.append("|---------|-----------|-----------|--------------|")
 
-    for cmd, row in analysis_cpu["top_cpu_commands"].head(10).iterrows():
+    for row in analysis_cpu["top_cpu_commands"].head(10).iter_rows(named=True):
         report.append(
-            f"| {cmd} | {row['mean_cpu']:.2f}% | {row['max_cpu']:.2f}% | {int(row['observations'])} |"
+            f"| {row['COMMAND']} | {row['mean_cpu']:.2f}% | {row['max_cpu']:.2f}% | {int(row['observations'])} |"
         )
 
     report.append("")
     report.append("**Key Findings:**")
-    top_cpu = analysis_cpu["top_cpu_commands"].iloc[0]
+    top_cpu = analysis_cpu["top_cpu_commands"].row(0, named=True)
     if top_cpu["mean_cpu"] > 1.0:
         report.append(
-            f"- **{analysis_cpu['top_cpu_commands'].index[0]}** is the primary CPU consumer, averaging {top_cpu['mean_cpu']:.2f}% CPU"
+            f"- **{top_cpu['COMMAND']}** is the primary CPU consumer, averaging {top_cpu['mean_cpu']:.2f}% CPU"
         )
         report.append(
             f"  - *User Impact:* This process competes with user applications for compute cycles"
@@ -631,12 +700,14 @@ def generate_markdown_report(
     report.append("| User | Avg CPU % | Max CPU % |")
     report.append("|------|-----------|-----------|")
 
-    for user, row in analysis_cpu["cpu_by_user"].iterrows():
-        report.append(f"| {user} | {row['mean_cpu']:.2f}% | {row['max_cpu']:.2f}% |")
+    for row in analysis_cpu["cpu_by_user"].iter_rows(named=True):
+        report.append(f"| {row['USER']} | {row['mean_cpu']:.2f}% | {row['max_cpu']:.2f}% |")
 
     report.append("")
     report.append("**Key Insights:**")
-    root_cpu = analysis_cpu["cpu_by_user"].loc["root", "mean_cpu"]
+    root_cpu = (
+        analysis_cpu["cpu_by_user"].filter(pl.col("USER") == "root")["mean_cpu"].item()
+    )
     report.append(f"- **root processes** account for {root_cpu:.2f}% average CPU usage")
     report.append(
         "- High root CPU usage typically comes from system daemons, kernel operations, and background tasks"
@@ -704,17 +775,17 @@ def generate_markdown_report(
     report.append("| Process | Avg Mem % | Max Mem % | Avg Resident MB |")
     report.append("|---------|-----------|-----------|-----------------|")
 
-    for cmd, row in analysis_memory["top_memory_commands"].head(10).iterrows():
+    for row in analysis_memory["top_memory_commands"].head(10).iter_rows(named=True):
         report.append(
-            f"| {cmd} | {row['mean_mem_pct']:.2f}% | {row['max_mem_pct']:.2f}% | {row['mean_res_mb']:.0f} MB |"
+            f"| {row['COMMAND']} | {row['mean_mem_pct']:.2f}% | {row['max_mem_pct']:.2f}% | {row['mean_res_mb']:.0f} MB |"
         )
 
     report.append("")
     report.append("**Key Findings:**")
-    top_mem = analysis_memory["top_memory_commands"].iloc[0]
+    top_mem = analysis_memory["top_memory_commands"].row(0, named=True)
     if top_mem["mean_mem_pct"] > 2.0:
         report.append(
-            f"- **{analysis_memory['top_memory_commands'].index[0]}** is the largest memory consumer at {top_mem['mean_mem_pct']:.2f}%"
+            f"- **{top_mem['COMMAND']}** is the largest memory consumer at {top_mem['mean_mem_pct']:.2f}%"
         )
         report.append(
             f"  - *User Impact:* This process is holding significant system memory, potentially causing page thrashing"
@@ -732,9 +803,9 @@ def generate_markdown_report(
     report.append("| User | Avg Mem % | Max Mem % | Total Resident MB |")
     report.append("|------|-----------|-----------|-------------------|")
 
-    for user, row in analysis_memory["memory_by_user"].iterrows():
+    for row in analysis_memory["memory_by_user"].iter_rows(named=True):
         report.append(
-            f"| {user} | {row['mean_mem_pct']:.2f}% | {row['max_mem_pct']:.2f}% | {row['total_res_mb']:.0f} MB |"
+            f"| {row['USER']} | {row['mean_mem_pct']:.2f}% | {row['max_mem_pct']:.2f}% | {row['total_res_mb']:.0f} MB |"
         )
 
     report.append("")
@@ -798,9 +869,9 @@ def generate_markdown_report(
         "T": "Stopped",
     }
 
-    total = analysis_io["state_distribution"].sum()
+    total = sum(analysis_io["state_distribution"].values())
     for state in ["D", "R", "S", "I", "Z", "T"]:
-        if state in analysis_io["state_distribution"].index:
+        if state in analysis_io["state_distribution"]:
             count = analysis_io["state_distribution"][state]
             pct = count / total * 100
             report.append(
@@ -810,7 +881,7 @@ def generate_markdown_report(
     report.append("")
 
     # I/O bound processes
-    if not analysis_io["io_bound_commands"].empty:
+    if not analysis_io["io_bound_commands"].is_empty():
         report.append("### Processes in I/O Wait (D State)")
         report.append("")
         report.append(
@@ -820,8 +891,8 @@ def generate_markdown_report(
         report.append("| Process | Time in I/O Wait % |")
         report.append("|---------|-------------------|")
 
-        for cmd, row in analysis_io["io_bound_commands"].head(10).iterrows():
-            report.append(f"| {cmd} | {row['D_percentage']:.1f}% |")
+        for row in analysis_io["io_bound_commands"].head(10).iter_rows(named=True):
+            report.append(f"| {row['COMMAND']} | {row['D_percentage']:.1f}% |")
 
         report.append("")
 
@@ -841,7 +912,7 @@ def generate_markdown_report(
     peak_mem = analysis_system["peak_system_mem"]
     high_io_wait = (
         analysis_io["state_distribution"].get("D", 0)
-        / analysis_io["state_distribution"].sum()
+        / sum(analysis_io["state_distribution"].values())
         * 100
     )
 
@@ -921,8 +992,8 @@ def generate_markdown_report(
     report.append("### Priority Actions")
     report.append("")
 
-    top_processes = analysis_cpu["top_cpu_commands"].index[0]
-    top_memory = analysis_memory["top_memory_commands"].index[0]
+    top_processes = analysis_cpu["top_cpu_commands"]["COMMAND"][0]
+    top_memory = analysis_memory["top_memory_commands"]["COMMAND"][0]
 
     report.append("1. **Monitor Top Processes**")
     report.append(f"   - Watch `{top_processes}` (highest CPU consumer)")
@@ -1052,7 +1123,7 @@ def run_full_analysis(verbose=True):
     df = load_data()
     if verbose:
         print(
-            f"   ✓ Loaded {len(df):,} records from {df['TIMESTAMP'].nunique()} snapshots\n"
+            f"   ✓ Loaded {len(df):,} records from {df['TIMESTAMP'].n_unique()} snapshots\n"
         )
 
     # Run analyses
@@ -1152,16 +1223,16 @@ def generate(output, data):
 
         io_wait_pct = (
             analysis_io["state_distribution"].get("D", 0)
-            / analysis_io["state_distribution"].sum()
+            / sum(analysis_io["state_distribution"].values())
             * 100
         )
         print(f"⏳ I/O Wait Processes:  {io_wait_pct:.1f}%")
 
         print(
-            f"\n📌 Top CPU Process:     {analysis_cpu['top_cpu_commands'].index[0]} ({analysis_cpu['top_cpu_commands'].iloc[0]['mean_cpu']:.2f}% avg)"
+            f"\n📌 Top CPU Process:     {analysis_cpu['top_cpu_commands']['COMMAND'][0]} ({analysis_cpu['top_cpu_commands']['mean_cpu'][0]:.2f}% avg)"
         )
         print(
-            f"📌 Top Memory Process:  {analysis_memory['top_memory_commands'].index[0]} ({analysis_memory['top_memory_commands'].iloc[0]['mean_mem_pct']:.2f}% avg)"
+            f"📌 Top Memory Process:  {analysis_memory['top_memory_commands']['COMMAND'][0]} ({analysis_memory['top_memory_commands']['mean_mem_pct'][0]:.2f}% avg)"
         )
 
         print(f"\n✅ Report generated successfully!")
@@ -1186,28 +1257,28 @@ def summary():
         # Quick metrics
         click.echo(f"📊 Data Coverage:")
         click.echo(f"   • Records: {len(df):,}")
-        click.echo(f"   • Snapshots: {df['TIMESTAMP'].nunique()}")
+        click.echo(f"   • Snapshots: {df['TIMESTAMP'].n_unique()}")
         click.echo(
             f"   • Time Range: {df['TIMESTAMP'].min()} to {df['TIMESTAMP'].max()}"
         )
-        click.echo(f"   • Unique Processes: {df['COMMAND'].nunique()}")
-        click.echo(f"   • Unique Users: {df['USER'].nunique()}\n")
+        click.echo(f"   • Unique Processes: {df['COMMAND'].n_unique()}")
+        click.echo(f"   • Unique Users: {df['USER'].n_unique()}\n")
 
         # CPU metrics
         click.echo(f"📊 CPU Metrics:")
         click.echo(f"   • Peak: {df['CPU_PERCENT'].max():.1f}%")
         click.echo(f"   • Mean: {df['CPU_PERCENT'].mean():.2f}%")
-        click.echo(f"   • Std Dev: {df['CPU_PERCENT'].std():.2f}%\n")
+        click.echo(f"   • Std Dev: {_std(df['CPU_PERCENT']):.2f}%\n")
 
         # Memory metrics
         click.echo(f"🧠 Memory Metrics:")
         click.echo(f"   • Peak: {df['MEM_PERCENT'].max():.2f}%")
         click.echo(f"   • Mean: {df['MEM_PERCENT'].mean():.2f}%")
-        click.echo(f"   • Std Dev: {df['MEM_PERCENT'].std():.2f}%\n")
+        click.echo(f"   • Std Dev: {_std(df['MEM_PERCENT']):.2f}%\n")
 
         # State distribution
         click.echo(f"📋 Process States:")
-        state_dist = df["STATE"].value_counts()
+        state_dist = state_counts(df)
         state_labels = {
             "R": "Running",
             "S": "Interruptible Sleep",
@@ -1216,9 +1287,9 @@ def summary():
             "Z": "Zombie",
             "T": "Stopped",
         }
-        total = state_dist.sum()
+        total = sum(state_dist.values())
         for state in ["R", "S", "D", "I", "Z", "T"]:
-            if state in state_dist.index:
+            if state in state_dist:
                 count = state_dist[state]
                 pct = count / total * 100
                 click.echo(
@@ -1250,21 +1321,13 @@ def top_processes(top_n):
         click.echo("TOP CPU-CONSUMING PROCESSES")
         click.echo("=" * 70 + "\n")
 
-        cpu_by_cmd = (
-            df.groupby("COMMAND")
-            .agg({"CPU_PERCENT": ["mean", "max", "std", "count"]})
-            .round(2)
-        )
-        cpu_by_cmd.columns = ["mean_cpu", "max_cpu", "std_cpu", "observations"]
-        cpu_by_cmd = cpu_by_cmd[cpu_by_cmd["observations"] > 1].sort_values(
-            "mean_cpu", ascending=False
-        )
+        cpu_by_cmd = cpu_by_command(df)
 
         click.echo(f"{'Process':<35s} {'Avg CPU':<12s} {'Max CPU':<12s} {'Count':<8s}")
         click.echo("-" * 70)
-        for cmd, row in cpu_by_cmd.head(top_n).iterrows():
+        for row in cpu_by_cmd.head(top_n).iter_rows(named=True):
             click.echo(
-                f"{cmd:<35s} {row['mean_cpu']:>10.2f}% {row['max_cpu']:>10.2f}% {int(row['observations']):>7,d}"
+                f"{row['COMMAND']:<35s} {row['mean_cpu']:>10.2f}% {row['max_cpu']:>10.2f}% {int(row['observations']):>7,d}"
             )
 
         # Top Memory processes
@@ -1272,21 +1335,20 @@ def top_processes(top_n):
         click.echo("TOP MEMORY-CONSUMING PROCESSES")
         click.echo("=" * 70 + "\n")
 
-        mem_by_cmd = (
-            df.groupby("COMMAND")
-            .agg({"MEM_PERCENT": ["mean", "max"], "RES_MB": ["mean", "max"]})
-            .round(2)
-        )
-        mem_by_cmd.columns = ["mean_mem", "max_mem", "mean_res", "max_res"]
-        mem_by_cmd = mem_by_cmd.sort_values("mean_mem", ascending=False)
+        mem_by_cmd = _round2(
+            df.group_by("COMMAND").agg(
+                _stats("MEM_PERCENT", mean_mem="mean", max_mem="max")
+                + _stats("RES_MB", mean_res="mean", max_res="max")
+            )
+        ).sort(["mean_mem", "COMMAND"], descending=[True, True])
 
         click.echo(
             f"{'Process':<35s} {'Avg Mem %':<12s} {'Max Mem %':<12s} {'Avg RES MB':<15s}"
         )
         click.echo("-" * 75)
-        for cmd, row in mem_by_cmd.head(top_n).iterrows():
+        for row in mem_by_cmd.head(top_n).iter_rows(named=True):
             click.echo(
-                f"{cmd:<35s} {row['mean_mem']:>10.2f}% {row['max_mem']:>10.2f}% {row['mean_res']:>13.0f} MB"
+                f"{row['COMMAND']:<35s} {row['mean_mem']:>10.2f}% {row['max_mem']:>10.2f}% {row['mean_res']:>13.0f} MB"
             )
 
         click.echo("")
@@ -1316,7 +1378,7 @@ def check_bottlenecks():
         peak_mem = analysis_system["peak_system_mem"]
         high_io_wait = (
             analysis_io["state_distribution"].get("D", 0)
-            / analysis_io["state_distribution"].sum()
+            / sum(analysis_io["state_distribution"].values())
             * 100
         )
 
